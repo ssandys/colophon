@@ -407,6 +407,68 @@ class ScanInstalledTest(unittest.TestCase):
                               {"num_ctx": 1})
 
 
+class ScanInstalledV2Test(unittest.TestCase):
+    """Ollama 0.40+: manifests-v2/<host>/<ns>/<name>/<tag> is a symlink to
+    the manifest's own blob, and the old manifests/ tree is migrated away."""
+
+    def _store(self, tmp):
+        import hashlib
+        root = os.path.join(tmp, "models")
+        os.makedirs(os.path.join(root, "blobs"))
+        manifest = json.dumps({"config": {"digest": "sha256:" + "c" * 64,
+                                          "size": 10},
+                               "layers": [{"digest": "sha256:" + "d" * 64,
+                                           "size": 90}]}).encode()
+        digest = "sha256-" + hashlib.sha256(manifest).hexdigest()
+        with open(os.path.join(root, "blobs", digest), "wb") as handle:
+            handle.write(manifest)
+        return root, digest
+
+    def _link(self, root, target, host="ollama.com", ns="library",
+              name="qwen3", tag="8b"):
+        link = os.path.join(root, "manifests-v2", host, ns, name, tag)
+        os.makedirs(os.path.dirname(link), exist_ok=True)
+        os.symlink(target, link)
+
+    def test_a_v2_symlinked_manifest_is_listed(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root, digest = self._store(tmp)
+            self._link(root, os.path.join("..", "..", "..", "..", "blobs",
+                                          digest))
+            entries, unique_bytes = collect.scan_installed(root)
+            self.assertEqual(names_of(entries), ["qwen3:8b"])
+            self.assertEqual(entries[0]["sizeBytes"], 100)
+            self.assertEqual(unique_bytes, 100)
+
+    def test_a_v2_link_out_of_the_store_reads_only_the_named_blob(self):
+        # The target's directory is ignored: only its basename, checked as a
+        # digest, is looked up under root/blobs.
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root, digest = self._store(tmp)
+            self._link(root, "/etc/passwd", name="escape")
+            self._link(root, "/somewhere/else/" + digest, name="moved")
+            entries, _ = collect.scan_installed(root)
+            self.assertEqual(names_of(entries), ["moved:8b"])
+
+    def test_a_name_in_both_layouts_is_listed_once(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root, digest = self._store(tmp)
+            self._link(root, os.path.join("..", "..", "..", "..", "blobs",
+                                          digest))
+            old = os.path.join(root, "manifests", "registry.ollama.ai",
+                               "library", "qwen3", "8b")
+            os.makedirs(os.path.dirname(old))
+            with open(old, "w") as handle:
+                json.dump({"layers": [{"size": 1}]}, handle)
+            entries, _ = collect.scan_installed(root)
+            self.assertEqual(names_of(entries), ["qwen3:8b"])
+            # The v2 entry wins.
+            self.assertEqual(entries[0]["sizeBytes"], 100)
+
+
 def names_of(entries):
     return [entry["name"] for entry in entries]
 

@@ -341,6 +341,23 @@ def _blob_path(root, digest):
     return os.path.join(root, "blobs", name)
 
 
+def _v2_manifest_path(root, path):
+    """The blob a manifests-v2 entry names, the entry itself if it is not a
+    symlink, or None if the link's target is not a digest.
+
+    _read_json refuses symlinks, and that guard stays: the link is never
+    followed. Only its target's final component is taken, checked as a
+    digest, and rebuilt under root/blobs, so a link aimed anywhere else
+    (an absolute path, ../ out of the store) reads nothing.
+    """
+    try:
+        target = os.readlink(path)
+    except OSError:
+        return path
+    blob = _blob_path(root, os.path.basename(target))
+    return blob
+
+
 def _short(value):
     """A string lifted out of a blob, capped. These reach QML Text items."""
     return str(value or "")[:MAX_FIELD_CHARS]
@@ -357,14 +374,23 @@ def scan_installed(root):
     layers; unique_bytes sums each blob digest once, because models share
     blobs. The rows can therefore add up to more than the total.
     """
-    pattern = os.path.join(root, "manifests", "*", "*", "*", "*")
+    # Two layouts. Ollama 0.40 moved manifests to manifests-v2/, where each
+    # tag is a symlink into blobs/, and migrates the old manifests/ tree on
+    # start. Both are scanned because a store can hold either, or both
+    # mid-migration; v2 is listed first so it wins a name present in both.
+    candidates = []
+    for subdir, is_v2 in (("manifests-v2", True), ("manifests", False)):
+        pattern = os.path.join(root, subdir, "*", "*", "*", "*")
+        candidates.extend((path, is_v2) for path in sorted(glob.glob(pattern)))
     entries = []
     seen = {}
+    labels = set()
     # Capped: every manifest here becomes a row the shell renders, and the
     # store is not ours. Far above any real library -- the development machine
     # has eleven models.
-    for path in sorted(glob.glob(pattern))[:MAX_MODELS]:
-        manifest = _read_json(path)
+    for path, is_v2 in candidates[:MAX_MODELS]:
+        source = _v2_manifest_path(root, path) if is_v2 else path
+        manifest = _read_json(source) if source else None
         if not manifest:
             continue
         parts = path.split(os.sep)
@@ -377,6 +403,10 @@ def scan_installed(root):
             continue
         registry, namespace, name, tag = (parts[-4], parts[-3], parts[-2],
                                           parts[-1])
+        label = model_label(registry, namespace, name, tag)
+        if label in labels:
+            continue
+        labels.add(label)
 
         size = 0
         # Each shape is checked rather than assumed: a corrupted manifest that
@@ -417,12 +447,14 @@ def scan_installed(root):
                     parameters[key] = raw[key]
 
         try:
-            modified = int(os.path.getmtime(path))
+            # lstat: for a v2 symlink, when the tag was last pointed, not
+            # when the blob it points at was written.
+            modified = int(os.lstat(path).st_mtime)
         except OSError:
             modified = None
 
         entries.append({
-            "name": model_label(registry, namespace, name, tag),
+            "name": label,
             "sizeBytes": size,
             "family": family,
             "parameterSize": _short(blob.get("model_type")),
